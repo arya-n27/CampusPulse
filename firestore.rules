@@ -1,0 +1,81 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isActiveOrganizer() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/Users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/Users/$(request.auth.uid)).data.isActive == true
+        && get(/databases/$(database)/documents/Users/$(request.auth.uid)).data.role in ['organizer', 'organiser'];
+    }
+
+    // Users collection:
+    // - Profile creation is restricted to the trusted Express backend (Firebase Admin SDK)
+    //   so users can never self-assign organizer or volunteer roles.
+    // - Users can only read their own profile.
+    // - Users can never modify uid, role, isActive, or createdAt.
+    match /Users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if false;
+      allow update: if isOwner(userId)
+        && resource.data.isActive == true
+        && !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['uid', 'role', 'isActive', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // Events collection:
+    // - Public/student read access is limited strictly to published events.
+    // - Organizers may also read their own draft/cancelled/completed events.
+    // - All event mutations and volunteer assignments run through Express + Admin SDK.
+    match /Events/{eventId} {
+      allow read: if resource.data.status == 'published'
+        || (isActiveOrganizer() && resource.data.organizerId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Registrations collection:
+    // - Students can read registrations they belong to (via memberUids).
+    // - Organizers can read registrations only for events they own.
+    // - All creations, seat allocations, team verifications, and cancellations
+    //   run exclusively inside Express + Firebase Admin SDK transactions.
+    match /Registrations/{registrationId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid in resource.data.memberUids
+        || (
+          isActiveOrganizer()
+          && exists(/databases/$(database)/documents/Events/$(resource.data.eventId))
+          && get(/databases/$(database)/documents/Events/$(resource.data.eventId)).data.organizerId == request.auth.uid
+        )
+      );
+      allow create, update, delete: if false;
+    }
+
+    // EventPasses collection:
+    // - All client access is denied because documents contain qrTokenHash.
+    // - Passes are issued, sanitized (stripping qrTokenHash), and verified
+    //   exclusively via Express + Firebase Admin SDK.
+    match /EventPasses/{passId} {
+      allow read, write: if false;
+    }
+
+    // Server-side concurrency/duplicate lock documents (Admin SDK only)
+    match /EventRegistrationLocks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // Default deny for all other collections and documents
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+
+# Environment variables (never commit local secrets)
+.env
+.env.*
+!.env.example
+
+# Firebase service account key files
+*firebase-adminsdk*.json
+serviceAccountKey*.json
+service-account*.json
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
