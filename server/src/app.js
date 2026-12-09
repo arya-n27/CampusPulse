@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import { initFirebaseAdmin } from './config/firebaseAdmin.js';
 import { getFirebaseAdminStatus } from './config/firebaseAdmin.js';
 import { createAiRouter } from './routes/aiRoutes.js';
 import { createAuthRouter } from './routes/authRoutes.js';
@@ -98,5 +99,9 @@ export function createApp({ authProvider, dbProvider, geminiService } = {}) {
   return app;
 }
 
+// Initialize Firebase Admin before creating the Express app and its routes.
+initFirebaseAdmin();
+
 const app = createApp();
+
 export default app;
