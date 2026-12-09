@@ -9,6 +9,11 @@
     "start": "node src/server.js",
     "test": "node --test"
   },
+  "overrides": {
+    "jwks-rsa": {
+      "jose": "4.15.9"
+    }
+  },
   "dependencies": {
     "@google/genai": "^3.8.0",
     "cors": "^2.8.6",
