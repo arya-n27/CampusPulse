@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createApp } from '../src/app.js';
+import { DEFAULT_GEMINI_MODEL, getGeminiModel } from '../src/config/aiConfig.js';
 import { createGeminiService } from '../src/services/geminiService.js';
 import { EVENTS_COLLECTION } from '../src/services/eventService.js';
 import { ROLES, USERS_COLLECTION } from '../src/services/userService.js';
@@ -398,6 +399,63 @@ test('Scenarios 11 & 12: Malformed Gemini output, quota exhaustion, network erro
       body: JSON.stringify({ idea: 'Slow event idea', category: 'Seminar' }),
     });
     assert.equal(res.status, 504);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Model config uses gemini-3.8-flash by default, supports GEMINI_MODEL override, and falls back on 503', async () => {
+  assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-3.8-flash');
+  const prevModel = process.env.GEMINI_MODEL;
+  process.env.GEMINI_MODEL = 'gemini-custom-test';
+  assert.equal(getGeminiModel(), 'gemini-custom-test');
+  if (prevModel === undefined) {
+    delete process.env.GEMINI_MODEL;
+  } else {
+    process.env.GEMINI_MODEL = prevModel;
+  }
+  assert.equal(getGeminiModel(), 'gemini-3.8-flash');
+
+  const calledModels = [];
+  const fallbackGemini = createGeminiService({
+    apiKeyProvider: () => 'fake-key',
+    model: 'gemini-3.8-flash',
+    fallbackModels: ['gemini-3.5-flash'],
+    sdkFactory: () => ({
+      models: {
+        async generateContent({ model }) {
+          calledModels.push(model);
+          if (model === 'gemini-3.8-flash') {
+            const err = new Error('UNAVAILABLE: experiencing high demand');
+            err.status = 503;
+            throw err;
+          }
+          return {
+            text: JSON.stringify({
+              suggestedTitle: 'Fallback Event Title',
+              shortSummary: 'Short summary here.',
+              detailedDescription: 'Detailed description here.',
+              suggestedAgenda: ['10:00 Welcome'],
+              targetAudienceDescription: 'All students',
+              participantRequirements: ['Laptop'],
+            }),
+          };
+        },
+      },
+    }),
+  });
+
+  const srv = await startTestServer(fallbackGemini);
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/ai/generate-event-draft`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-org', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idea: 'Cloud workshop for students', category: 'Workshop' }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.draft.suggestedTitle, 'Fallback Event Title');
+    assert.deepEqual(calledModels, ['gemini-3.8-flash', 'gemini-3.5-flash']);
   } finally {
     await srv.close();
   }

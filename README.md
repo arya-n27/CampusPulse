@@ -174,7 +174,7 @@ cp server/.env.example server/.env
 | `FIREBASE_CLIENT_EMAIL` | Service account `client_email` | `firebase-adminsdk-...@...iam.gserviceaccount.com` |
 | `FIREBASE_PRIVATE_KEY` | Service account `private_key` | `"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"` |
 | `GEMINI_API_KEY` | Google Gemini API key (backend-only) | From Google AI Studio |
-| `GEMINI_MODEL` | Optional centralized Gemini model ID | `gemini-2.5-flash` |
+| `GEMINI_MODEL` | Optional centralized Gemini model ID | `gemini-3.8-flash` |
 
 ---
 

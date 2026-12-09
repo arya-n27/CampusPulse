@@ -1,5 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
-import { AI_CONFIG, getGeminiApiKey } from '../config/aiConfig.js';
+import {
+  AI_CONFIG,
+  getGeminiApiKey,
+  getGeminiModel,
+} from '../config/aiConfig.js';
 import { HttpError } from '../utils/eventValidation.js';
 
 export function parseStrictJsonResponse(rawText) {
@@ -21,6 +25,16 @@ export function parseStrictJsonResponse(rawText) {
       'AI returned a malformed response that could not be parsed.'
     );
   }
+}
+
+function sanitizeErrorForLog(error) {
+  const status = error?.status || error?.statusCode || 'unknown';
+  const rawMsg = String(error?.message || error || 'Unknown error');
+  // Redact any API key patterns just in case an upstream URL/message includes one
+  const safeMsg = rawMsg
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+  return { status, safeMsg };
 }
 
 export function classifyGeminiError(error) {
@@ -47,29 +61,43 @@ export function classifyGeminiError(error) {
     status === 401 ||
     status === 403 ||
     msg.includes('api_key') ||
+    msg.includes('api key') ||
     msg.includes('permission') ||
     msg.includes('unauthorized')
   ) {
     return new HttpError(
       503,
-      'AI service authentication failed. Please check GEMINI_API_KEY configuration.'
+      'AI service authentication failed. Please verify GEMINI_API_KEY configuration.'
     );
   }
 
   if (
     status === 404 ||
-    msg.includes('model') ||
+    msg.includes('not_found') ||
     msg.includes('not found') ||
+    msg.includes('no longer available') ||
     msg.includes('unsupported')
   ) {
     return new HttpError(
       503,
-      'The configured Gemini model is currently unavailable.'
+      'The configured Gemini model is unavailable or unsupported.'
     );
   }
 
   if (
+    status === 503 &&
+    (msg.includes('unavailable') || msg.includes('high demand'))
+  ) {
+    return new HttpError(
+      503,
+      'The Gemini AI service is experiencing temporary high demand. Please try again shortly.'
+    );
+  }
+
+  if (
+    status === 504 ||
     msg.includes('timeout') ||
+    msg.includes('deadline') ||
     msg.includes('aborted') ||
     error?.name === 'AbortError'
   ) {
@@ -95,13 +123,28 @@ export function classifyGeminiError(error) {
   );
 }
 
+function isTransientHighDemandError(error) {
+  const status = Number(error?.status || error?.statusCode || 0);
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    status === 503 ||
+    status === 504 ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('deadline')
+  );
+}
+
 /**
- * Create a reusable Gemini client wrapper with centralized model, timeout, and error handling.
+ * Create a reusable Gemini client wrapper with centralized model, timeout, fallback, and safe logging.
  */
 export function createGeminiService({
   apiKeyProvider = getGeminiApiKey,
-  sdkFactory = (apiKey) => new GoogleGenAI({ apiKey }),
-  model = AI_CONFIG.model,
+  sdkFactory = (apiKey, timeout) =>
+    new GoogleGenAI({ apiKey, httpOptions: { timeout } }),
+  model,
+  modelProvider = () => model || getGeminiModel(),
+  fallbackModels = [],
   timeoutMs = AI_CONFIG.timeoutMs,
 } = {}) {
   function isConfigured() {
@@ -109,25 +152,15 @@ export function createGeminiService({
     return typeof key === 'string' && key.trim().length > 0;
   }
 
-  async function generateJson({
-    systemInstruction,
-    prompt,
-    temperature = 0.3,
-  }) {
-    const apiKey = apiKeyProvider();
-    if (!apiKey || !apiKey.trim()) {
-      throw new HttpError(
-        503,
-        'Gemini AI service is not configured. Set GEMINI_API_KEY in server/.env.'
-      );
-    }
-
-    const ai = sdkFactory(apiKey.trim());
+  async function invokeSingleModel(
+    ai,
+    targetModel,
+    { systemInstruction, prompt, temperature }
+  ) {
     let timeoutHandle;
-
     try {
       const generationPromise = ai.models.generateContent({
-        model,
+        model: targetModel,
         contents: prompt,
         config: {
           systemInstruction,
@@ -151,8 +184,6 @@ export function createGeminiService({
             '';
 
       return parseStrictJsonResponse(rawText);
-    } catch (error) {
-      throw classifyGeminiError(error);
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
@@ -160,11 +191,62 @@ export function createGeminiService({
     }
   }
 
+  async function generateJson({
+    systemInstruction,
+    prompt,
+    temperature = 0.3,
+  }) {
+    const apiKey = apiKeyProvider();
+    if (!apiKey || !apiKey.trim()) {
+      throw new HttpError(
+        503,
+        'Gemini AI service is not configured. Set GEMINI_API_KEY in server/.env.'
+      );
+    }
+
+    const primaryModel = modelProvider();
+    const candidates = Array.from(
+      new Set([primaryModel, ...(Array.isArray(fallbackModels) ? fallbackModels : [])])
+    ).filter(Boolean);
+
+    const ai = sdkFactory(apiKey.trim(), timeoutMs);
+    let lastError = null;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const targetModel = candidates[i];
+      try {
+        return await invokeSingleModel(ai, targetModel, {
+          systemInstruction,
+          prompt,
+          temperature,
+        });
+      } catch (error) {
+        lastError = error;
+        const { status, safeMsg } = sanitizeErrorForLog(error);
+        console.error(
+          `[CampusPulse][Gemini] Model "${targetModel}" failed (status=${status}): ${safeMsg}`
+        );
+
+        const hasNext = i < candidates.length - 1;
+        if (hasNext && isTransientHighDemandError(error)) {
+          continue;
+        }
+        throw classifyGeminiError(error);
+      }
+    }
+
+    throw classifyGeminiError(lastError);
+  }
+
   return {
-    model,
+    get model() {
+      return modelProvider();
+    },
     isConfigured,
     generateJson,
   };
 }
 
-export const defaultGeminiService = createGeminiService();
+export const defaultGeminiService = createGeminiService({
+  fallbackModels: AI_CONFIG.fallbackModels,
+});
